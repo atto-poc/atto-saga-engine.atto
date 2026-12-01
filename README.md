@@ -41,3 +41,27 @@ Keep state in explicit owners; use typed operations and bounded queues, with det
 
 Suggested layout: `src/` domain and adapters; `tests/` fixtures; `formal/` models; `bench/` workloads; `docs/` evidence. See [Atto specification](https://github.com/atto-lang/atto-spec) and [POC conformance](https://github.com/atto-poc/atto-poc-conformance).
 <!-- /atto-poc-roadmap-v1 -->
+
+<!-- atto-poc-implementation-v2 -->
+## Detailed implementation design (proposed)
+
+### Components and ownership
+Durable workflow journal, step runner, compensation registry, retry scheduler. Use typed messages, bounded queues and explicit state owners.
+
+### Algorithm and implementation order
+Define explicit step/compensation pairs and stable idempotency keys. Journal intent and outcome; on failure compensate completed steps in reverse order, retry failed compensations and surface unresolved state.
+
+### Executable acceptance workload
+Simulated order reserves stock, authorizes mock payment and books shipping; fail last step, crash during compensation, resume without double refund or reservation leak.
+
+### Formal obligations
+Check legal transition graph, idempotent compensation under adapter contract, no completed state with unresolved required step. Record assumptions, model bounds and counterexamples; model evidence alone is not guest evidence.
+
+### Benchmark
+Recovery time, journal bytes per saga and concurrent workflow throughput. Pin workload, source/compiler SHA, actual runner, allocations and peak memory.
+
+### Delivery gates
+- Implement deterministic Atto reference fixture and negative tests.
+- Execute real guest integration and failure-injection tests with bounded resources.
+- Run formal checks and qualify applicable backends independently; AOT and zero-guest-GC need measured evidence. Host-only and zero-step CI are not executed guest results.
+<!-- /atto-poc-implementation-v2 -->
