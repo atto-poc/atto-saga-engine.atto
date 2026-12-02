@@ -65,3 +65,7 @@ Recovery time, journal bytes per saga and concurrent workflow throughput. Pin wo
 - Execute real guest integration and failure-injection tests with bounded resources.
 - Run formal checks and qualify applicable backends independently; AOT and zero-guest-GC need measured evidence. Host-only and zero-step CI are not executed guest results.
 <!-- /atto-poc-implementation-v2 -->
+
+## Bounded executable saga foundation (qualification pending)
+
+Seven-state serialized order workflow; 1,296 histories; ordered refund then release; duplicate operation idempotence and terminal state immutability. Six SMT queries. Effects are modeled state flags, not actual stock, payment or shipping adapters; no durable recovery or external exactly-once guarantee.
