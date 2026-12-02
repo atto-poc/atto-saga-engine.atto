@@ -1,0 +1,45 @@
+(set-logic QF_LIA)
+(declare-const p Int)
+(declare-const op Int)
+(assert (and (<= 0 p) (<= p 6)))
+(define-fun step ((s Int) (o Int)) Int
+ (ite (and (= s 0) (= o 0)) 1
+ (ite (and (= s 0) (= o 3)) 6
+ (ite (and (= s 1) (= o 1)) 2
+ (ite (and (= s 1) (= o 3)) 5
+ (ite (and (= s 2) (= o 2)) 3
+ (ite (and (= s 2) (= o 3)) 4
+ (ite (and (= s 4) (= o 4)) 5
+ (ite (and (= s 5) (= o 5)) 6 s)))))))))
+(define-fun stock ((s Int)) Bool (and (<= 1 s) (<= s 5)))
+(define-fun paid ((s Int)) Bool (and (<= 2 s) (<= s 4)))
+(define-fun n () Int (step p op))
+(push)
+(assert (or (< n 0) (> n 6) (and (paid n) (not (stock n)))))
+(check-sat)
+(pop)
+(push)
+(assert (distinct (step n op) n))
+(check-sat)
+(pop)
+(push)
+(assert (or (= p 3) (= p 6)))
+(assert (distinct n p))
+(check-sat)
+(pop)
+(push)
+(assert (= p 4))
+(assert (= op 5))
+(assert (distinct n 4))
+(check-sat)
+(pop)
+(push)
+(assert (distinct (step (step 4 4) 5) 6))
+(check-sat)
+(pop)
+(push)
+(assert (= p 2))
+(assert (= op 3))
+(assert (= n 4))
+(check-sat)
+(pop)
