@@ -1,0 +1,137 @@
+// TIP TARGET SOURCE — atto-spec main @ a4902dfb (2026-12-26). NOT compiler-verified.
+// The order saga as typed values: phases, operations, the transition rule and
+// the compensation plan. Pure; no actors.
+//
+// Same semantics as the executed lane (src/main.atto, compiled by CI):
+//   phases 0 empty, 1 reserved, 2 paid, 3 shipped, 4 refund pending,
+//          5 release pending, 6 compensated
+//   ops    0 reserve, 1 pay, 2 ship, 3 fail, 4 refund, 5 release
+// Repeated or out-of-order operations are no-ops. tip/parity_test.atto checks
+// that `transition` here equals the executed lane's on every 4-step history.
+//
+// Owner rules: value blocks end with `^`; implicit results only in
+// `if ... then ... else ... fi` and `::` bodies; sigils only at call sites;
+// paren-free `f::do a, b;`.
+
+define pub enum Phase as
+  Empty
+  Reserved
+  Paid
+  Shipped
+  RefundPending
+  ReleasePending
+  Compensated
+end
+
+define pub enum Op as
+  Reserve
+  Pay
+  Ship
+  Fail
+  Refund
+  Release
+end
+
+// Total transition function. Every unlisted (phase, op) pair is a no-op, so
+// duplicates and late deliveries are harmless, and the terminal phases
+// (Shipped, Compensated) never change.
+pub fnc transition(Phase phase, Op op) -> Phase ::
+  match<Phase> (phase, op) over
+    on (Phase.Empty, Op.Reserve) -> Phase.Reserved,
+    on (Phase.Empty, Op.Fail) -> Phase.Compensated,       // nothing to undo
+    on (Phase.Reserved, Op.Pay) -> Phase.Paid,
+    on (Phase.Reserved, Op.Fail) -> Phase.ReleasePending,
+    on (Phase.Paid, Op.Ship) -> Phase.Shipped,
+    on (Phase.Paid, Op.Fail) -> Phase.RefundPending,
+    on (Phase.RefundPending, Op.Refund) -> Phase.ReleasePending,
+    on (Phase.ReleasePending, Op.Release) -> Phase.Compensated,
+    on (unchanged, _) -> unchanged
+  end
+end
+
+// Which resources a phase still holds: the two a compensation must give back.
+pub fnc holds_stock(Phase phase) -> bool ::
+  match<bool> phase over
+    on Phase.Reserved -> true,
+    on Phase.Paid -> true,
+    on Phase.Shipped -> true,
+    on Phase.RefundPending -> true,
+    on Phase.ReleasePending -> true,
+    on _ -> false
+  end
+end
+
+pub fnc holds_money(Phase phase) -> bool ::
+  match<bool> phase over
+    on Phase.Paid -> true,
+    on Phase.Shipped -> true,
+    on Phase.RefundPending -> true,
+    on _ -> false
+  end
+end
+
+pub fnc is_terminal(Phase phase) -> bool :: phase eq Phase.Shipped or phase eq Phase.Compensated end
+
+// The compensation that a phase still owes, in the order it must run:
+// money is refunded before stock is released (never the reverse).
+pub fnc owed_compensation(Phase phase) -> List<Op> ::
+  match<List<Op>> phase over
+    on Phase.RefundPending -> [Op.Refund, Op.Release],
+    on Phase.ReleasePending -> [Op.Release],
+    on _ -> []
+  end
+end
+
+// --- codes shared with the executed lane ---------------------------------------------
+
+pub fnc phase_code(Phase phase) -> int ::
+  match<int> phase over
+    on Phase.Empty -> 0,
+    on Phase.Reserved -> 1,
+    on Phase.Paid -> 2,
+    on Phase.Shipped -> 3,
+    on Phase.RefundPending -> 4,
+    on Phase.ReleasePending -> 5,
+    on Phase.Compensated -> 6
+  end
+end
+
+pub fnc op_of(int code) -> Option<Op> ::
+  match<Option<Op>> code over
+    on 0 -> Some(Op.Reserve),
+    on 1 -> Some(Op.Pay),
+    on 2 -> Some(Op.Ship),
+    on 3 -> Some(Op.Fail),
+    on 4 -> Some(Op.Refund),
+    on 5 -> Some(Op.Release),
+    on _ -> None
+  end
+end
+
+// --- lifecycle as protocol typestate --------------------------------------------------
+// The coordinator implements this, so the compiler can reject, for example,
+// a Ship sent to a saga that is already compensating.
+
+define pub protocol OrderSagaProtocol as
+  initial Empty
+  state Empty as
+    on Reserve -> Reserved
+    on Fail -> Compensated
+  end
+  state Reserved as
+    on Pay -> Paid
+    on Fail -> ReleasePending
+  end
+  state Paid as
+    on Ship -> Shipped
+    on Fail -> RefundPending
+  end
+  state RefundPending as
+    on Refund -> ReleasePending
+  end
+  state ReleasePending as
+    on Release -> Compensated
+  end
+  terminal state Shipped
+  terminal state Compensated
+end

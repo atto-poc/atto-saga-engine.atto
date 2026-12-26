@@ -1,0 +1,101 @@
+// TIP TARGET SOURCE — atto-spec main @ a4902dfb (2026-12-26). NOT compiler-verified.
+// Saga participants. Each one is idempotent by (order, operation): a retried
+// step or compensation returns the original outcome without acting twice,
+// which is what makes compensation replay safe.
+//
+// Failure injection is part of `init`: `fail_on` makes an operation fail
+// permanently, and `flaky` makes the first N attempts fail transiently, so the
+// coordinator's retry path is exercised.
+
+import actors from std.actors;
+import s from +tip/saga;
+
+define pub newtype OrderId(string)
+  where value.length gte 1 and value.length lte 64;
+end
+
+define pub enum StepError as
+  Rejected(string)          // permanent: the saga must compensate
+  Transient(string)         // retry with backoff
+end
+
+define pub class Perform implements actors.UnaryRequest<Result<void, StepError>> as
+  const OrderId order;
+  const s.Op op;
+end
+
+define pub struct Faults as
+  Set<s.Op> fail_on;
+  int flaky;
+end
+
+pub fnc no_faults() -> Faults :: Faults(fail_on: Set.empty(), flaky: 0) end
+
+// One actor type serves all three roles; `ops` limits what it accepts:
+// inventory {Reserve, Release}, payments {Pay, Refund}, shipping {Ship}.
+define pub serial actor Participant receives Perform as
+  init {
+    string role;
+    Set<s.Op> ops;
+    Faults faults;
+  }
+
+  state {
+    let string role: "";
+    let Set<s.Op> ops: Set.empty();
+    let Faults faults: no_faults();
+    let Map<(OrderId, s.Op), Result<void, StepError>> done: {};
+    let int attempts: 0;
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut st| -> {
+      st.role = startup.role;
+      st.ops = startup.ops;
+      st.faults = startup.faults;
+    });
+  }
+
+  receive(ActorMail<Perform> mail) -> void using state.write {
+    val request = mail.value;
+    val outcome = self.handle_state(critical-write |mut st| -> {
+      // Idempotency: a completed (order, op) returns its recorded outcome.
+      val key = (request.order, request.op);
+      do match<void> st.done.get(key) over
+        on Some(recorded) -> { return recorded; }
+        on None -> {}
+      end
+      guard st.ops.contains(request.op) {
+        return Err(StepError.Rejected("${st.role} does not perform ${request.op}"));
+      }
+      st.attempts += 1;
+      if st.attempts lte st.faults.flaky do
+        // Transient failures are NOT recorded: the retry must really run.
+        return Err(StepError.Transient("${st.role} unavailable"));
+      fi
+      val result = if st.faults.fail_on.contains(request.op)
+        then Err(StepError.Rejected("${st.role} refused ${request.op}"))
+        else Ok(void) fi;
+      st.done.upsert(key => result);
+      ^ result;
+    });
+    mail.respond_with(outcome).or_throw();
+  }
+end
+
+define pub struct Participants as
+  ActorRef<Participant> inventory;
+  ActorRef<Participant> payments;
+  ActorRef<Participant> shipping;
+end
+
+mtd (self: Participants) for_op(s.Op op) -> ActorRef<Participant> ::
+  match<ActorRef<Participant>> op over
+    on s.Op.Reserve -> self.inventory,
+    on s.Op.Release -> self.inventory,
+    on s.Op.Pay -> self.payments,
+    on s.Op.Refund -> self.payments,
+    on _ -> self.shipping
+  end
+end

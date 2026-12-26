@@ -8,7 +8,8 @@ Fail one step and verify the correct compensations replay safely.
 
 ## Status
 
-This repository currently documents the proposed scope.
+- **Executed lane:** `src/main.atto` (pinned Java guest qualification), unchanged.
+- **Tip-of-spec implementation (2026-12-26, TARGET SOURCE, NOT_EXECUTED):** `tip/` holds a journaled saga coordinator with idempotent participants, retries, compensation in the right order (refund before release) and crash recovery by replay. It also exercises both annotation styles (`@Name(...)` and `#[...]`). `tip/parity_test.atto` checks it against the executed lane on all 1,296 four-step histories. See [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md).
 
 <!-- atto-poc-roadmap-v1 -->
 ## Implementation roadmap

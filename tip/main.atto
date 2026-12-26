@@ -1,0 +1,73 @@
+// TIP TARGET SOURCE — atto-spec main @ a4902dfb (2026-12-26). NOT compiler-verified.
+// Demo (README): "fail one step and verify the correct compensations replay
+// safely", plus the happy path, transient faults and crash recovery.
+
+import stdio from std.io;
+import telemetry from std.telemetry;
+import s from +tip/saga;
+import p from +tip/participants;
+import c from +tip/coordinator;
+
+fnc check(bool ok, string scenario) -> void {
+  unless ok { throw! new Error("FAIL " + scenario); }
+}
+
+susp fnc participants(p.Faults inventory, p.Faults payments, p.Faults shipping) -> p.Participants {
+  ^ p.Participants(
+    inventory: await spawn p.Participant() with { init { role = "inventory"; ops = Set.of(s.Op.Reserve, s.Op.Release); faults = inventory; } },
+    payments: await spawn p.Participant() with { init { role = "payments"; ops = Set.of(s.Op.Pay, s.Op.Refund); faults = payments; } },
+    shipping: await spawn p.Participant() with { init { role = "shipping"; ops = Set.of(s.Op.Ship); faults = shipping; } }
+  );
+}
+
+susp fnc saga(p.Participants parts, c.SagaJournal journal) -> ActorRef<c.SagaCoordinator> {
+  ^ await spawn c.SagaCoordinator() with { init { participants = parts; journal = take! journal; } };
+}
+
+susp fnc run_one(p.Faults inventory, p.Faults payments, p.Faults shipping, string order) -> c.SagaReceipt {
+  val parts = await participants(inventory, payments, shipping);
+  val coordinator = await saga(parts, new c.MemoryJournal());
+  ^ (await coordinator.request(c.RunSaga(order: p.OrderId(order)))).or_throw();
+}
+
+pub susp fnc main() -> int {
+  using telemetry.span("saga.demo") as mut @span {
+    val ok = p.no_faults();
+
+    // Happy path: shipped, nothing to compensate.
+    val shipped = await run_one(ok, ok, ok, "order-1");
+    check::do shipped.phase eq s.Phase.Shipped and shipped.compensated.is_empty(), "happy path ships";
+
+    // Payment refused: stock was reserved, so only Release is owed.
+    val refused = await run_one(ok, p.Faults(fail_on: Set.of(s.Op.Pay), flaky: 0), ok, "order-2");
+    check::do refused.compensated eq [s.Op.Release], "payment failure releases stock";
+    check::do refused.phase eq s.Phase.Compensated, "payment failure ends compensated";
+
+    // Shipping refused: refund money BEFORE releasing stock.
+    val unshippable = await run_one(ok, ok, p.Faults(fail_on: Set.of(s.Op.Ship), flaky: 0), "order-3");
+    check::do unshippable.compensated eq [s.Op.Refund, s.Op.Release], "refund precedes release";
+
+    // Flaky payments: two transient failures, then success; no compensation.
+    val flaky = await run_one(ok, p.Faults(fail_on: Set.empty(), flaky: 2), ok, "order-4");
+    check::do flaky.phase eq s.Phase.Shipped, "transient failures are retried";
+
+    // Crash recovery: the journal says reserve and pay committed and ship
+    // failed before the crash. A fresh coordinator must only compensate.
+    val journal = new c.MemoryJournal();
+    val order = p.OrderId("order-5");
+    await journal.append(order, c.SagaEvent.Applied(s.Op.Reserve));
+    await journal.append(order, c.SagaEvent.Applied(s.Op.Pay));
+    await journal.append(order, c.SagaEvent.Failed(s.Op.Ship, "crashed mid-saga"));
+    val parts = await participants(ok, ok, ok);
+    val recovered = await saga(parts, journal.clone_ref());
+    val after_crash = (await recovered.request(c.RunSaga(:order))).or_throw();
+    check::do after_crash.compensated eq [s.Op.Refund, s.Op.Release], "recovery compensates exactly what is owed";
+
+    // Replaying the saga again is a no-op: Compensated is terminal.
+    val again = (await recovered.request(c.RunSaga(:order))).or_throw();
+    check::do again.compensated.is_empty() and again.phase eq s.Phase.Compensated, "replay is safe";
+    span.set_attribute("saga.orders", 5);
+  }
+  stdio.out << "PASS saga-engine tip";
+  ^ 0;
+}

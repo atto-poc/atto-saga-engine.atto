@@ -1,0 +1,101 @@
+// TIP TARGET SOURCE — atto-spec main @ a4902dfb (2026-12-26). NOT compiler-verified.
+// Parity: the tip saga must behave exactly like the executed lane
+// (src/main.atto, compiled and run by .github/workflows/qualification.yml).
+// Every 4-step history over the 6 operations (6^4 = 1,296, the same
+// inventory the executed lane checks) must reach the same phase code, with
+// the same stock and payment holdings.
+
+#![deny(unsafe)]
+
+import assert from std.assert;
+import stdio from std.io;
+import legacy from +src/main;
+import s from +tip/saga;
+
+// The integer-code API survives as a shim so old callers keep compiling,
+// marked with a Java-style annotation that tooling reports at every use.
+@deprecated("use s.transition(Phase, Op); integer codes are kept for parity only")
+pub fnc transition_code(int phase, int op) -> int ::
+  if phase lt 0 or phase gt 6 then phase
+  else match<int> s.op_of(op) over
+    on Some(typed) -> s.phase_code(s.transition(phase_of(phase), typed)),
+    on None -> phase
+  end fi
+end
+
+fnc phase_of(int code) -> s.Phase ::
+  match<s.Phase> code over
+    on 1 -> s.Phase.Reserved,
+    on 2 -> s.Phase.Paid,
+    on 3 -> s.Phase.Shipped,
+    on 4 -> s.Phase.RefundPending,
+    on 5 -> s.Phase.ReleasePending,
+    on 6 -> s.Phase.Compensated,
+    on _ -> s.Phase.Empty
+  end
+end
+
+#[test]
+fnc every_history_matches_the_executed_lane() -> void {
+  let mut histories = 0;
+  for a in 0..6 do
+    for b in 0..6 do
+      for c in 0..6 do
+        for d in 0..6 do
+          let mut tip = s.Phase.Empty;
+          let mut executed = 0;
+          for code in [a, b, c, d] do
+            set tip <- s.transition(tip, s.op_of(code).unwrap());
+            set executed <- legacy.transition(executed, code);
+          done
+          assert.equal::do s.phase_code(tip), executed;
+          // Bound first: a bare `::do` argument may not start with `(`.
+          val stock = if s.holds_stock(tip) then 1 else 0 fi;
+          val paid = if s.holds_money(tip) then 1 else 0 fi;
+          assert.equal::do stock, legacy.stock(executed);
+          assert.equal::do paid, legacy.paid(executed);
+          // Domain invariant: money is never held without stock.
+          assert.true::do !s.holds_money(tip) or s.holds_stock(tip);
+          set histories += 1;
+        done
+      done
+    done
+  done
+  assert.equal::do histories, 1296;
+}
+
+#[test]
+fnc compensation_order_refunds_before_release() -> void {
+  assert.equal::do s.owed_compensation(s.Phase.RefundPending), [s.Op.Refund, s.Op.Release];
+  assert.equal::do s.owed_compensation(s.Phase.ReleasePending), [s.Op.Release];
+  assert.true::do s.owed_compensation(s.Phase.Shipped).is_empty();
+}
+
+#[test]
+#[allow(deprecated)]
+fnc deprecated_shim_still_agrees() -> void {
+  for phase in 0..7 do
+    for op in 0..6 do
+      assert.equal::do transition_code(phase, op), legacy.transition(phase, op);
+    done
+  done
+}
+
+pub fnc main() -> int {
+  val tests: List<(string, fnc() -> void)> = [
+    ("every_history_matches_the_executed_lane", every_history_matches_the_executed_lane),
+    ("compensation_order_refunds_before_release", compensation_order_refunds_before_release),
+    ("deprecated_shim_still_agrees", deprecated_shim_still_agrees)
+  ];
+  let mut failed = 0;
+  for (name, test) in tests do
+    do match<void> trap! test() over
+      on Ok(_) -> { stdio.out << "PASS ${name}"; }
+      on Err(error) -> {
+        stdio.out << "FAIL ${name}: ${error.message}";
+        set failed += 1;
+      }
+    end
+  done
+  ^ if failed eq 0 then 0 else 1 fi;
+}
