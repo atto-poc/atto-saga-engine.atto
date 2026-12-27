@@ -1,0 +1,90 @@
+// TIP TARGET SOURCE — atto-spec main (2026-12-26). NOT compiler-verified.
+// Saga policies: which failures are retried, which compensate, and the
+// small callable toolkit the coordinator builds them from.
+//
+// Constructs exercised here (feature-coverage gate, atto-poc-conformance):
+// define contract, define keyword, abstract classes with @Override and
+// @Throws, `begin ... end` bodies, ::call / ::partial :: / ::curry $ /
+// ::ref / ::compose, and the And/Or/Xor builtins.
+
+import s from +tip/saga;
+import p from +tip/participants;
+
+// Every saga must satisfy this; checked at build time, grants nothing.
+define contract CompensatingSaga as
+  guarantees [compensation_idempotent, refund_before_release, journal_before_act]
+end
+
+// `define keyword saga_step as class`: a saga step is a class that also
+// carries a forward operation and its compensation.
+define keyword saga_step as class
+
+// --- failure policy as an abstract class ------------------------------------------------
+
+define pub class PolicyViolation extends Error as
+  constructor(string why) { super(why); }
+end
+
+define pub abstract class FailurePolicy as
+  pub fnc should_retry(p.StepError error, int attempt) -> bool
+  begin
+    ^ false;
+  end
+
+  @Throws(PolicyViolation)
+  pub fnc max_attempts() -> int
+  begin
+    ^ 1;
+  end
+end
+
+define pub class TransientRetry extends FailurePolicy as
+  private int limit;
+  constructor(int limit) { set self.limit <- limit; }
+
+  @Override
+  pub fnc should_retry(p.StepError error, int attempt) -> bool
+  begin
+    val transient = match<bool> error over
+      on p.StepError.Transient(_) -> true,
+      on p.StepError.Rejected(_) -> false
+    end;
+    ^ And(transient, attempt lt self.limit);
+  end
+
+  @Override
+  @Throws(PolicyViolation)
+  pub fnc max_attempts() -> int
+  begin
+    guard self.limit gte 1 { throw! new PolicyViolation("retry limit must be positive"); }
+    ^ self.limit;
+  end
+end
+
+// --- callable toolkit ----------------------------------------------------------------------
+
+fnc backoff_ms(int attempt, int base) -> int :: base * (1 <<< attempt.min(6)) end
+
+fnc cap_ms(int delay, int ceiling) -> int :: if delay gt ceiling then ceiling else delay fi end
+
+// `::partial ::, b` leaves the first slot open and fixes the second;
+// `::curry $, $` keeps both slots open as a chain of one-input callables;
+// `::ref` selects a callable without invoking it; `::compose` chains two
+// (language/explicit-invocation-v1.md).
+define pub const BACKOFF_FROM_50: Fnc<int, int> = backoff_ms::partial ::, 50;
+define pub const CAP_5S: Fnc<int, int> = cap_ms::partial ::, 5000;
+define pub const DELAY_FOR_ATTEMPT: Fnc<int, int> = CAP_5S::compose BACKOFF_FROM_50;
+define pub const CURRIED_BACKOFF = backoff_ms::curry $, $;
+define pub const BACKOFF_REF = backoff_ms::ref;
+
+// Two spellings of the same delay: the composed callable, and a direct
+// paren-free `::call` with the cap applied explicitly.
+pub fnc delay_for(int attempt) -> int :: DELAY_FOR_ATTEMPT(attempt) end
+pub fnc delay_direct(int attempt) -> int :: (backoff_ms::call attempt, 50).min(5000) end
+
+// A phase needs compensation if it still holds money or stock and has not
+// reached a terminal phase.
+pub fnc must_compensate(s.Phase phase) -> bool {
+  val holds_something = Or(s.holds_money(phase), s.holds_stock(phase));
+  ^ And(holds_something, !s.is_terminal(phase));
+}
