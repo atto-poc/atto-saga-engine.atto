@@ -1,0 +1,207 @@
+// TIP TARGET SOURCE — atto-spec main @ a4902dfb (2026-12-26). NOT compiler-verified.
+// The saga coordinator: one serial durable actor per order. It journals every
+// decision before acting on it, runs forward steps through the participants,
+// and on a permanent failure replays the owed compensations, money before
+// stock, retrying transient failures with backoff until they succeed.
+//
+// Recovery: replaying the journal through `s.transition` rebuilds the phase,
+// and `s.owed_compensation(phase)` says exactly what is left to undo. That is
+// "fail one step and verify the correct compensations replay safely" from the
+// README, across a crash.
+//
+// Annotations, both styles (language/unified-annotations-attributes-v1.md):
+// Java-style `@Name(...)` typed annotations and Rust-style `#[...]` / `#![...]`
+// attributes are one system with different spellings. `@name` in a binding
+// position (`using x as @name`) is a const alias, not an annotation; the
+// declaration grammar tells them apart.
+
+#![deny(unsafe)]
+
+import actors from std.actors;
+import time from std.time;
+import s from +tip/saga;
+import p from +tip/participants;
+
+// --- typed annotations ------------------------------------------------------------------
+
+@retention(#runtime)
+@target(#method)
+define annotation SagaStep {
+  Symbol step;
+  int max_attempts = 5;
+}
+
+@retention(#compile)
+@target(#method)
+define annotation Compensates {
+  Symbol step;
+}
+
+// --- journal ---------------------------------------------------------------------------------
+
+define pub enum SagaEvent as
+  Applied(s.Op)          // a forward step or compensation completed
+  Failed(s.Op, string)   // a forward step failed permanently
+end
+
+#[derive(Debug, Clone, Eq)]
+define pub struct SagaReceipt as
+  p.OrderId order;
+  s.Phase phase;
+  List<s.Op> compensated;
+end
+
+define pub interface SagaJournal as
+  susp fnc append(p.OrderId order, SagaEvent event) -> Result<void, string>;
+  susp fnc load(p.OrderId order) -> Result<List<SagaEvent>, string>;
+end
+
+// The one reducer, for live operation and recovery alike. A terminal phase
+// never changes, whatever event arrives late.
+@pure
+@ensures(!s.is_terminal(phase) or result eq phase)
+pub fnc apply_event(s.Phase phase, SagaEvent event) -> s.Phase ::
+  match<s.Phase> event over
+    on SagaEvent.Applied(op) -> s.transition(phase, op),
+    on SagaEvent.Failed(_, _) -> s.transition(phase, s.Op.Fail)
+  end
+end
+
+@pure
+pub fnc replay(List<SagaEvent> events) -> s.Phase ::
+  events.iter().fold(s.Phase.Empty, |phase, event| -> apply_event(phase, event))
+end
+
+// --- mail --------------------------------------------------------------------------------------
+
+define pub class RunSaga implements actors.UnaryRequest<Result<SagaReceipt, string>> as
+  const p.OrderId order;
+end
+
+define pub enum Retry as
+  Backoff(Duration)
+  GiveUp
+end
+
+// Exponential backoff, capped; compensations never give up (they must
+// eventually succeed), forward steps stop after `max_attempts`.
+@pure
+pub fnc retry_policy(int attempt, int max_attempts, bool compensating) -> Retry ::
+  if compensating or attempt lt max_attempts
+    then Retry.Backoff((50ms * (1 <<< attempt.min(6))).min(5s))
+    else Retry.GiveUp fi
+end
+
+// --- the coordinator ------------------------------------------------------------------------------
+
+@mailbox_capacity(16)
+@supervision(#transient)
+define pub serial durable actor SagaCoordinator receives RunSaga implements s.OrderSagaProtocol as
+  init {
+    p.Participants participants;
+    SagaJournal journal;
+  }
+
+  state {
+    let p.Participants participants;
+    let SagaJournal journal;
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut st| -> {
+      st.participants = startup.participants;
+      st.journal = take! startup.journal;
+    });
+  }
+
+  susp receive(ActorMail<RunSaga> mail) -> void using state.read {
+    mail.respond_with(await self.run(mail.value.order)).or_throw();
+  }
+
+  // Resume from the journal: a fresh saga starts at Empty, a crashed one at
+  // whatever its committed events say.
+  private susp fnc run(p.OrderId order) -> Result<SagaReceipt, string> using state.read {
+    val (participants, journal) = self.handle_state(critical-read |st| -> (st.participants, st.journal.clone_ref()));
+    let mut phase = replay((await journal.load(order))?);
+    let mut compensated = List<s.Op>.empty();
+
+    // Forward steps, in order, until a terminal phase or a permanent failure.
+    for op in [s.Op.Reserve, s.Op.Pay, s.Op.Ship] do
+      if s.is_terminal(phase) or !s.owed_compensation(phase).is_empty() do break; fi
+      if s.transition(phase, op) eq phase do continue; fi       // already applied before a crash
+      val outcome = await self.forward(order, op, participants);
+      val event = match<SagaEvent> outcome over
+        on Ok(_) -> SagaEvent.Applied(op),
+        on Err(why) -> SagaEvent.Failed(op, why)
+      end;
+      (await journal.append(order, event))?;                     // journal BEFORE moving on
+      set phase <- apply_event(phase, event);
+    done
+
+    // Compensations owed by the phase, money first, each until it succeeds.
+    for undo in s.owed_compensation(phase) do
+      await self.compensate(order, undo, participants);
+      (await journal.append(order, SagaEvent.Applied(undo)))?;
+      set phase <- s.transition(phase, undo);
+      compensated.push(undo);
+    done
+    ^ Ok(SagaReceipt(:order, :phase, :compensated));
+  }
+
+  @SagaStep(#forward, max_attempts: 3)
+  private susp fnc forward(p.OrderId order, s.Op op, p.Participants participants) -> Result<void, string> {
+    let mut attempt = 0;
+    loop {
+      val result = await participants.for_op(op).request(p.Perform(:order, :op));
+      do match<void> result over
+        on Ok(_) -> { return Ok(void); }
+        on Err(p.StepError.Rejected(why)) -> { return Err(why); }
+        on Err(p.StepError.Transient(why)) -> {
+          set attempt += 1;
+          do match<void> retry_policy(attempt, 3, false) over
+            on Retry.Backoff(delay) -> { await time.sleep(delay); }
+            on Retry.GiveUp -> { return Err("gave up after ${attempt} attempts: ${why}"); }
+          end
+        }
+      end
+    }
+  }
+
+  // Both annotation styles on one declaration: the typed Java-style
+  // annotation and a Rust-style attribute.
+  @Compensates(#refund_or_release)
+  #[inline(never)]
+  private susp fnc compensate(p.OrderId order, s.Op undo, p.Participants participants) -> void {
+    let mut attempt = 0;
+    loop {
+      val result = await participants.for_op(undo).request(p.Perform(:order, op: undo));
+      do match<void> result over
+        on Ok(_) -> { return; }
+        on Err(_) -> {
+          // Compensations are idempotent and must eventually succeed.
+          set attempt += 1;
+          do match<void> retry_policy(attempt, 0, true) over
+            on Retry.Backoff(delay) -> { await time.sleep(delay); }
+            on Retry.GiveUp -> { return; }                       // unreachable for compensations
+          end
+        }
+      end
+    }
+  }
+end
+
+// In-memory journal for demos and fixtures. The durable implementation is a
+// separate gate (see atto-durable-objects for an event-journal design).
+define pub class MemoryJournal implements SagaJournal as
+  private Map<p.OrderId, List<SagaEvent>> events = {};
+
+  pub susp fnc append(p.OrderId order, SagaEvent event) -> Result<void, string> {
+    set self.events <- self.events.with_entry(order => [...self.events.get(order).unwrap_or([]), event]);
+    ^ Ok(void);
+  }
+
+  pub susp fnc load(p.OrderId order) -> Result<List<SagaEvent>, string> {
+    ^ Ok(self.events.get(order).unwrap_or([]));
+  }
+end
