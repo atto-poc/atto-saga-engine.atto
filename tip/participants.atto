@@ -20,8 +20,8 @@ define pub enum StepError as
 end
 
 define pub class Perform implements actors.UnaryRequest<Result<void, StepError>> as
-  const OrderId order;
-  const s.Op op;
+  val OrderId order;
+  val s.Op op;
 end
 
 define pub struct Faults as
@@ -51,9 +51,9 @@ define pub serial actor Participant receives Perform as
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut st| -> {
-      st.role = startup.role;
-      st.ops = startup.ops;
-      st.faults = startup.faults;
+      set st.role <- startup.role;
+      set st.ops <- startup.ops;
+      set st.faults <- startup.faults;
     });
   }
 
@@ -69,7 +69,7 @@ define pub serial actor Participant receives Perform as
       guard st.ops.contains(request.op) {
         return Err(StepError.Rejected("${st.role} does not perform ${request.op}"));
       }
-      st.attempts += 1;
+      set st.attempts += 1;
       if st.attempts lte st.faults.flaky do
         // Transient failures are NOT recorded: the retry must really run.
         return Err(StepError.Transient("${st.role} unavailable"));
