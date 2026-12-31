@@ -75,7 +75,7 @@ end
 // --- mail --------------------------------------------------------------------------------------
 
 define pub class RunSaga implements actors.UnaryRequest<Result<SagaReceipt, string>> as
-  const p.OrderId order;
+  val p.OrderId order;
 end
 
 define pub enum Retry as
@@ -110,8 +110,8 @@ define pub serial durable actor SagaCoordinator receives RunSaga implements s.Or
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut st| -> {
-      st.participants = startup.participants;
-      st.journal = take! startup.journal;
+      set st.participants <- startup.participants;
+      set st.journal <- take! startup.journal;
     });
   }
 
