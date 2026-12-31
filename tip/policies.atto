@@ -22,7 +22,8 @@ define keyword saga_step as class
 // --- failure policy as an abstract class ------------------------------------------------
 
 define pub class PolicyViolation extends Error as
-  constructor(string why) { super(why); }
+  pub final string why;
+  constructor(string why) { set self.why <- why; }
 end
 
 define pub abstract class FailurePolicy as
@@ -81,6 +82,16 @@ define pub const BACKOFF_REF = backoff_ms::ref;
 // paren-free `::call` with the cap applied explicitly.
 pub fnc delay_for(int attempt) -> int :: DELAY_FOR_ATTEMPT(attempt) end
 pub fnc delay_direct(int attempt) -> int :: (backoff_ms::call attempt, 50).min(5000) end
+
+// The same call from a Tuple product: `.apply` binds its elements by position
+// (language/callable-invocation-intrinsics-v1.md).
+pub fnc delay_applied(int attempt) -> int :: backoff_ms.apply(tuple(attempt, 50)).min(5000) end
+
+/* Not enabled: jitter needs a seeded random source recorded in the journal,
+   or replay would pick different delays.
+   /* Jitter spreads the retries of sagas that failed together. */
+   fnc jittered_ms(int attempt, int base, int jitter) -> int :: backoff_ms(attempt, base) + jitter end
+*/
 
 // A phase needs compensation if it still holds money or stock and has not
 // reached a terminal phase.
